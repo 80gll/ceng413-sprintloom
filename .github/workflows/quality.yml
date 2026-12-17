@@ -1,0 +1,57 @@
+name: Quality gate
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      db:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - name: Install and check source
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm run preview
+      - name: Test logic, roles and PostgreSQL persistence
+        env:
+          TEST_DATABASE_URL: postgres://postgres:${{ github.run_id }}-${{ github.run_attempt }}-ci@127.0.0.1:5432/postgres
+        run: npm test
+      - name: Check dependencies and scan for embedded credentials
+        run: |
+          npm audit --audit-level=high
+          if git grep -lE '(gh[pousr]_[[:alnum:]]{30,}|github_pat_[[:alnum:]_]{40,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|AKIA[0-9A-Z]{16})' -- .; then
+            exit 1
+          fi
+          npm sbom --sbom-format=cyclonedx > "$RUNNER_TEMP/sbom.json"
+      - name: Build and smoke test the non-root container
+        run: |
+          docker build -t sprintloom:ci .
+          docker run -d --name smoke --network host --cpus=0.5 --memory=256m -e DATABASE_URL=postgres://postgres:${{ github.run_id }}-${{ github.run_attempt }}-ci@127.0.0.1:5432/postgres sprintloom:ci
+          trap 'docker logs smoke; docker rm -f smoke' EXIT
+          test "$(docker exec smoke id -u)" != 0
+          curl --retry 8 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:8080/readyz
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS http://127.0.0.1:8080/ | grep -q Sprintloom
+          curl -fsS -H 'Content-Type: application/json' -d '{"demo":true}' http://127.0.0.1:8080/api/create | node -e "const data=JSON.parse(require('node:fs').readFileSync(0)); if(data.state.projects.length !== 1) process.exit(1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sprintloom-preview-and-sbom
+          path: |
+            Sprintloom.html
+            ${{ runner.temp }}/sbom.json
